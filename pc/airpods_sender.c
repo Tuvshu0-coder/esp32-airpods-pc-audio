@@ -1,0 +1,140 @@
+/* Captures what Windows is playing (WASAPI loopback) and sends it to the ESP32. */
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "audio_protocol.h"
+
+static void find_port(char *out, size_t n)
+{
+    HKEY k;
+    snprintf(out, n, "COM3");
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &k)) return;
+    for (DWORD i = 0;; i++) {
+        char name[256]; BYTE val[64]; DWORD nl = sizeof(name), vl = sizeof(val) - 1, type;
+        if (RegEnumValueA(k, i, name, &nl, NULL, &type, val, &vl)) break;
+        val[vl] = 0;
+        if (strstr(name, "Silabser") || strstr(name, "VCP")) { snprintf(out, n, "%s", (char *)val); break; }
+    }
+    RegCloseKey(k);
+}
+
+static HANDLE open_port(const char *port)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "\\\\.\\%s", port);
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return h;
+    DCB d = {0}; d.DCBlength = sizeof(d);
+    GetCommState(h, &d);
+    d.BaudRate = AP_BAUD; d.ByteSize = 8; d.Parity = NOPARITY; d.StopBits = ONESTOPBIT;
+    d.fBinary = TRUE; d.fOutxCtsFlow = FALSE; d.fOutX = d.fInX = FALSE;
+    d.fDtrControl = DTR_CONTROL_DISABLE; d.fRtsControl = RTS_CONTROL_DISABLE;
+    if (!SetCommState(h, &d)) { CloseHandle(h); return INVALID_HANDLE_VALUE; }
+    COMMTIMEOUTS t = {MAXDWORD, 0, 0, 0, 1000};   /* reads return at once */
+    SetCommTimeouts(h, &t);
+    return h;
+}
+
+/* returns 1 to restart capture (output device changed), 0 if the port is gone */
+static int run(HANDLE com, FILE *log)
+{
+    IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL;
+    IAudioClient *ac = NULL; IAudioCaptureClient *cap = NULL;
+    static int16_t block[AP_FRAMES * 2];
+    static uint8_t pkt[AP_PACKET], rx[512];
+    static adpcm_t l, r;
+    int fill = 0, peak = 0, result = 1;
+    DWORD last = GetTickCount();
+
+    WAVEFORMATEX wf = {0};
+    wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = 2; wf.nSamplesPerSec = AP_RATE;
+    wf.wBitsPerSample = 16; wf.nBlockAlign = 4; wf.nAvgBytesPerSec = AP_RATE * 4;
+
+    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) ||
+        FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) ||
+        FAILED(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac)) ||
+        FAILED(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED,
+               AUDCLNT_STREAMFLAGS_LOOPBACK | 0x80000000 /* AUTOCONVERTPCM */ | 0x08000000 /* SRC_DEFAULT_QUALITY */,
+               2000000 /* 200 ms */, 0, &wf, NULL)) ||
+        FAILED(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cap)) ||
+        FAILED(IAudioClient_Start(ac))) {
+        printf("\nCannot capture from the default sound output. Retrying...\n");
+        Sleep(2000);
+        goto done;
+    }
+    printf("Capturing. Play something on the PC. Close this window to stop.\n");
+
+    for (;;) {
+        UINT32 next = 0;
+        HRESULT hr = IAudioCaptureClient_GetNextPacketSize(cap, &next);
+        if (FAILED(hr)) goto done;
+        while (next) {
+            BYTE *data; UINT32 frames; DWORD flags;
+            if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &frames, &flags, NULL, NULL))) goto done;
+            const int16_t *in = (const int16_t *)data;
+            for (UINT32 i = 0; i < frames; i++) {
+                int16_t a = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i];
+                int16_t b = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i + 1];
+                if (abs(a) > peak) peak = abs(a);
+                block[2 * fill] = a; block[2 * fill + 1] = b;
+                if (++fill == AP_FRAMES) {
+                    DWORD wrote = 0;
+                    ap_build_packet(pkt, &l, &r, block);
+                    if (!WriteFile(com, pkt, sizeof(pkt), &wrote, NULL)) { result = 0; goto done; }
+                    fill = 0;
+                }
+            }
+            IAudioCaptureClient_ReleaseBuffer(cap, frames);
+            if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &next))) goto done;
+        }
+        DWORD got = 0;
+        if (!ReadFile(com, rx, sizeof(rx), &got, NULL)) { result = 0; goto done; }
+        if (got && log) { fwrite(rx, 1, got, log); fflush(log); }
+        if (GetTickCount() - last >= 500) {
+            char bar[21];
+            int n = peak * 20 / 32767;
+            memset(bar, ' ', 20); memset(bar, '#', n); bar[20] = 0;
+            printf("\rPC sound level [%s]", bar); fflush(stdout);
+            peak = 0; last = GetTickCount();
+            /* notice a changed default output device */
+            IMMDevice *now = NULL; LPWSTR x = NULL, y = NULL; int changed = 0;
+            if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &now))) {
+                IMMDevice_GetId(now, &x); IMMDevice_GetId(dev, &y);
+                changed = x && y && wcscmp(x, y) != 0;
+                CoTaskMemFree(x); CoTaskMemFree(y); IMMDevice_Release(now);
+            }
+            if (changed) goto done;
+        }
+        Sleep(4);
+    }
+done:
+    if (cap) IAudioCaptureClient_Release(cap);
+    if (ac) { IAudioClient_Stop(ac); IAudioClient_Release(ac); }
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    char port[64];
+    if (argc > 1) snprintf(port, sizeof(port), "%s", argv[1]); else find_port(port, sizeof(port));
+    HANDLE com = open_port(port);
+    if (com == INVALID_HANDLE_VALUE) {
+        printf("Cannot open %s. Is the ESP32 plugged in, and is FLASH.bat or another copy of this closed?\n", port);
+        system("pause");
+        return 1;
+    }
+    printf("ESP32 on %s. AirPods can take up to 30 seconds to connect.\n", port);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    FILE *log = fopen("esp32-log.txt", "wb");
+    while (run(com, log)) Sleep(200);
+    printf("\nLost the ESP32. Plug it back in and start this again.\n");
+    system("pause");
+    return 1;
+}
