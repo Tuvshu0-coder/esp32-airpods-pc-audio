@@ -235,6 +235,12 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
                 ESP_LOGI(BT_AV_TAG, "a2dp connecting to peer: %s", s_peer_bdname);
                 /* connect source to peer device specified by Bluetooth Device Address */
                 esp_a2d_source_connect(s_peer_bda);
+            } else if (peer_load()) {
+                /* Already paired: go back to calling the saved AirPods, which may
+                 * only now be out of their case. They cannot be discovered
+                 * unless in pairing mode. */
+                ESP_LOGI(BT_AV_TAG, "Retrying the saved device.");
+                s_a2d_state = APP_AV_STATE_UNCONNECTED;
             } else {
                 /* not discovered, continue to discover */
                 ESP_LOGI(BT_AV_TAG, "Device discovery failed, continue to discover...");
