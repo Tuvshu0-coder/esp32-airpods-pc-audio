@@ -368,9 +368,10 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 }
 
 /* ---- audio from the PC over UART0 ---- */
-#define RING_BYTES   (32 * 1024)     /* about 185 ms of audio */
-#define PREFILL      (12 * 1024)
+#define RING_BYTES   (40 * 1024)     /* about 230 ms of audio */
+#define PREFILL      (16 * 1024)
 static StreamBufferHandle_t s_ring;
+static volatile uint32_t s_gaps;  /* times playback ran out of audio */
 
 static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
 {
@@ -385,6 +386,7 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
     size_t got = playing ? xStreamBufferReceive(s_ring, data, len, 0) : 0;
     if (got < (size_t)len) {
         memset(data + got, 0, len - got);
+        if (playing) s_gaps++;
         playing = false;
     }
     return len;
@@ -399,14 +401,36 @@ static void uart_audio_task(void *arg)
 {
     static uint8_t body[AP_BODY + 1];
     static int16_t pcm[AP_FRAMES * 2];
+    uint32_t good = 0, bad = 0, full = 0;
+    TickType_t last = xTaskGetTickCount();
     uint8_t c = 0;
+
+    /* Installed from this task so the UART interrupt runs on core 1, away from
+     * Bluetooth. Interrupt early: the hardware FIFO holds only 128 bytes, about
+     * 1.4 ms at this speed. */
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 16384, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, AP_BAUD));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_0, 32));
+
     for (;;) {
+        if (xTaskGetTickCount() - last >= pdMS_TO_TICKS(5000)) {
+            last = xTaskGetTickCount();
+            ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu",
+                     (unsigned long)good, (unsigned long)bad,
+                     (unsigned long)full, (unsigned long)s_gaps);
+        }
         if (!uart_get(&c, 1) || c != AP_MAGIC0) continue;
         if (!uart_get(&c, 1) || c != AP_MAGIC1) continue;
-        if (!uart_get(body, sizeof(body)) || !ap_parse_packet(body, pcm)) continue;
+        if (!uart_get(body, sizeof(body)) || !ap_parse_packet(body, pcm)) {
+            bad++;
+            continue;
+        }
+        good++;
         /* drop the whole block if there is no room, so left/right stay aligned */
         if (xStreamBufferSpacesAvailable(s_ring) >= sizeof(pcm)) {
             xStreamBufferSend(s_ring, pcm, sizeof(pcm), 0);
+        } else {
+            full++;
         }
     }
 }
@@ -415,8 +439,6 @@ static void uart_audio_start(void)
 {
     s_ring = xStreamBufferCreate(RING_BYTES, 1);
     assert(s_ring);
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 8192, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, AP_BAUD));
     xTaskCreatePinnedToCore(uart_audio_task, "uart_audio", 4096, NULL, 5, NULL, 1);
 }
 
