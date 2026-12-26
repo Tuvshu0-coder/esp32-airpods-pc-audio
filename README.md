@@ -6,7 +6,7 @@ Play PC audio on AirPods through an ESP32, for a PC without Bluetooth.
 
 - [x] Beep test: an ESP32 connects to AirPods 4 and plays a quiet beep
 - [x] Stream PC audio over the USB serial cable (tested with AirPods 4)
-- [ ] AirPods stem presses control playback on the PC (written, not yet tested on hardware)
+- [x] AirPods stem presses control playback on the PC (tested with AirPods 4)
 
 ## Hardware
 
