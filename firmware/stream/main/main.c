@@ -85,6 +85,9 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len);
 /* callback function for AVRCP controller */
 static void bt_app_rc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param);
 
+/* callback function for AVRCP target (button presses) */
+static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param);
+
 /* handler for heart beat timer */
 static void bt_app_a2d_heart_beat(TimerHandle_t arg);
 
@@ -331,9 +334,16 @@ static void bt_av_hdl_stack_evt(uint16_t event, void *p_param)
         esp_avrc_ct_init();
         esp_avrc_ct_register_callback(bt_app_rc_ct_cb);
 
-        esp_avrc_rn_evt_cap_mask_t evt_set = {0};
-        esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &evt_set, ESP_AVRC_RN_VOLUME_CHANGE);
-        ESP_ERROR_CHECK(esp_avrc_tg_set_rn_evt_cap(&evt_set));
+        /* accept the AirPods' button commands */
+        ESP_ERROR_CHECK(esp_avrc_tg_register_callback(bt_app_rc_tg_cb));
+        ESP_ERROR_CHECK(esp_avrc_tg_init());
+        static const esp_avrc_pt_cmd_t keys[] = {ESP_AVRC_PT_CMD_PLAY, ESP_AVRC_PT_CMD_PAUSE, ESP_AVRC_PT_CMD_STOP,
+                                                 ESP_AVRC_PT_CMD_FORWARD, ESP_AVRC_PT_CMD_BACKWARD};
+        esp_avrc_psth_bit_mask_t psth = {0};
+        for (int i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth, keys[i]);
+        }
+        ESP_ERROR_CHECK(esp_avrc_tg_set_psth_cmd_filter(ESP_AVRC_PSTH_FILTER_SUPPORTED_CMD, &psth));
 
         esp_a2d_source_init();
         esp_a2d_register_callback(&bt_app_a2d_cb);
@@ -725,6 +735,28 @@ static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param)
         break;
     }
     }
+}
+
+/* AirPods button presses: pass them to the PC as "@KEY x" lines */
+static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param)
+{
+    if (event != ESP_AVRC_TG_PASSTHROUGH_CMD_EVT) {
+        return;
+    }
+    ESP_LOGI("KEYS", "code 0x%x, state %d", param->psth_cmd.key_code, param->psth_cmd.key_state);
+    if (param->psth_cmd.key_state != 0) { /* 0 = pressed, 1 = released */
+        return;
+    }
+    char k = 0;
+    switch (param->psth_cmd.key_code) {
+    case ESP_AVRC_PT_CMD_PLAY:
+    case ESP_AVRC_PT_CMD_PAUSE:
+    case ESP_AVRC_PT_CMD_STOP:     k = 'P'; break;
+    case ESP_AVRC_PT_CMD_FORWARD:  k = 'N'; break;
+    case ESP_AVRC_PT_CMD_BACKWARD: k = 'B'; break;
+    default: return;
+    }
+    printf("\n" AP_KEY_TAG "%c\n", k);
 }
 
 /* callback function for AVRCP controller */

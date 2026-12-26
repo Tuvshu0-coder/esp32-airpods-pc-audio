@@ -76,3 +76,28 @@ static inline int ap_parse_packet(const uint8_t *b, int16_t *pcm)
     }
     return 1;
 }
+
+/* ESP32 -> PC, mixed in with its log text: a line "@KEY x".
+ * x: P = play/pause, N = next, B = previous.
+ * Feed every received byte; returns the key when a full line has arrived. */
+#define AP_KEY_TAG "@KEY "
+typedef struct { char line[8]; int n; } ap_keys_t;
+
+static inline char ap_key_feed(ap_keys_t *k, char c)
+{
+    static const char tag[] = AP_KEY_TAG;
+    char key = 0;
+    if (c == '\r') return 0;
+    if (c != '\n') {
+        if (k->n < (int)sizeof(k->line)) k->line[k->n] = c;
+        if (k->n < 1000) k->n++;
+        return 0;
+    }
+    if (k->n == 6) {
+        key = k->line[5];
+        for (int i = 0; i < 5; i++) if (k->line[i] != tag[i]) key = 0;
+        if (key != 'P' && key != 'N' && key != 'B') key = 0;
+    }
+    k->n = 0;
+    return key;
+}

@@ -54,6 +54,16 @@ static float windows_gain(IAudioEndpointVolume *vol)
     return powf(10.0f, db / 20.0f);
 }
 
+static void press_media_key(char k)
+{
+    INPUT in[2] = {0};
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = in[1].ki.wVk = k == 'N' ? VK_MEDIA_NEXT_TRACK : k == 'B' ? VK_MEDIA_PREV_TRACK : VK_MEDIA_PLAY_PAUSE;
+    in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    in[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
 /* returns 1 to restart capture (output device changed), 0 if the port is gone */
 static int run(HANDLE com, FILE *log)
 {
@@ -63,6 +73,7 @@ static int run(HANDLE com, FILE *log)
     static int16_t block[AP_FRAMES * 2];
     static uint8_t pkt[AP_PACKET], rx[512];
     static adpcm_t l, r;
+    static ap_keys_t keys;
     int fill = 0, peak = 0, result = 1;
     DWORD last = GetTickCount();
 
@@ -111,6 +122,10 @@ static int run(HANDLE com, FILE *log)
         }
         DWORD got = 0;
         if (!ReadFile(com, rx, sizeof(rx), &got, NULL)) { result = 0; goto done; }
+        for (DWORD i = 0; i < got; i++) {
+            char k = ap_key_feed(&keys, (char)rx[i]);
+            if (k) press_media_key(k);
+        }
         if (got && log) { fwrite(rx, 1, got, log); fflush(log); }
         if (GetTickCount() - last >= 500) {
             char bar[21];

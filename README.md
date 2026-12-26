@@ -6,6 +6,7 @@ Play PC audio on AirPods through an ESP32, for a PC without Bluetooth.
 
 - [x] Beep test: an ESP32 connects to AirPods 4 and plays a quiet beep
 - [x] Stream PC audio over the USB serial cable (tested with AirPods 4)
+- [ ] AirPods stem presses control playback on the PC (written, not yet tested on hardware)
 
 ## Hardware
 
@@ -37,5 +38,5 @@ The firmware is adapted from Espressif's `a2dp_source` example (Unlicense OR CC0
 Build the sender with:
 
 ```
-zig cc -target x86_64-windows-gnu -O2 -Icommon pc/airpods_sender.c -o airpods-sender.exe -lole32 -ladvapi32
+zig cc -target x86_64-windows-gnu -O2 -Icommon pc/airpods_sender.c -o airpods-sender.exe -lole32 -ladvapi32 -luser32
 ```
