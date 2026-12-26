@@ -1,15 +1,33 @@
-/* Captures what Windows is playing (WASAPI loopback) and sends it to the ESP32. */
+/* Captures what Windows is playing (WASAPI loopback) and sends it to the ESP32.
+ * Runs without a window: right-click its tray icon to exit. */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "audio_protocol.h"
+#include "tray_icon.h"
+
+#define WM_TRAY   (WM_APP + 1)
+#define WM_STATUS (WM_APP + 2)   /* wParam: 1 = working, 0 = waiting */
+#define ID_EXIT   1
+
+static HWND g_wnd;
+static volatile LONG g_quit;
+static char g_status[96] = "Starting";
+static const char *g_port_arg;
+
+static void set_status(int ok, const char *text)
+{
+    snprintf(g_status, sizeof(g_status), "%s", text);
+    PostMessageA(g_wnd, WM_STATUS, ok, 0);
+}
 
 static void find_port(char *out, size_t n)
 {
@@ -74,7 +92,7 @@ static int run(HANDLE com, FILE *log)
     static uint8_t pkt[AP_PACKET], rx[512];
     static adpcm_t l, r;
     static ap_keys_t keys;
-    int fill = 0, peak = 0, result = 1;
+    int fill = 0, result = 1;
     DWORD last = GetTickCount();
 
     WAVEFORMATEX wf = {0};
@@ -89,14 +107,14 @@ static int run(HANDLE com, FILE *log)
                2000000 /* 200 ms */, 0, &wf, NULL)) ||
         FAILED(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cap)) ||
         FAILED(IAudioClient_Start(ac))) {
-        printf("\nCannot capture from the default sound output. Retrying...\n");
+        set_status(0, "No Windows sound output to capture");
         Sleep(2000);
         goto done;
     }
     IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&vol);
-    printf("Capturing. Play something on the PC. Close this window to stop.\n");
+    set_status(1, "Sending PC sound to the ESP32");
 
-    for (;;) {
+    while (!g_quit) {
         UINT32 next = 0;
         HRESULT hr = IAudioCaptureClient_GetNextPacketSize(cap, &next);
         if (FAILED(hr)) goto done;
@@ -108,7 +126,6 @@ static int run(HANDLE com, FILE *log)
             for (UINT32 i = 0; i < frames; i++) {
                 int16_t a = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i];
                 int16_t b = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i + 1];
-                if (abs(a) > peak) peak = abs(a);
                 block[2 * fill] = (int16_t)(a * gain); block[2 * fill + 1] = (int16_t)(b * gain);
                 if (++fill == AP_FRAMES) {
                     DWORD wrote = 0;
@@ -128,11 +145,7 @@ static int run(HANDLE com, FILE *log)
         }
         if (got && log) { fwrite(rx, 1, got, log); fflush(log); }
         if (GetTickCount() - last >= 500) {
-            char bar[21];
-            int n = peak * 20 / 32767;
-            memset(bar, ' ', 20); memset(bar, '#', n); bar[20] = 0;
-            printf("\rPC sound level [%s]", bar); fflush(stdout);
-            peak = 0; last = GetTickCount();
+            last = GetTickCount();
             /* notice a changed default output device */
             IMMDevice *now = NULL; LPWSTR x = NULL, y = NULL; int changed = 0;
             if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &now))) {
@@ -153,21 +166,99 @@ done:
     return result;
 }
 
-int main(int argc, char **argv)
+static DWORD WINAPI worker(void *arg)
 {
-    char port[64];
-    if (argc > 1) snprintf(port, sizeof(port), "%s", argv[1]); else find_port(port, sizeof(port));
-    HANDLE com = open_port(port);
-    if (com == INVALID_HANDLE_VALUE) {
-        printf("Cannot open %s. Is the ESP32 plugged in, and is FLASH.bat or another copy of this closed?\n", port);
-        system("pause");
-        return 1;
-    }
-    printf("ESP32 on %s. AirPods can take up to 30 seconds to connect.\n", port);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     FILE *log = fopen("esp32-log.txt", "wb");
-    while (run(com, log)) Sleep(200);
-    printf("\nLost the ESP32. Plug it back in and start this again.\n");
-    system("pause");
-    return 1;
+    while (!g_quit) {
+        char port[64];
+        if (g_port_arg) snprintf(port, sizeof(port), "%s", g_port_arg); else find_port(port, sizeof(port));
+        HANDLE com = open_port(port);
+        if (com == INVALID_HANDLE_VALUE) {
+            char t[96];
+            snprintf(t, sizeof(t), "Waiting for the ESP32 (%s)", port);
+            set_status(0, t);
+        } else {
+            while (!g_quit && run(com, log)) Sleep(200);
+            CloseHandle(com);
+        }
+        for (int i = 0; i < 20 && !g_quit; i++) Sleep(100);
+    }
+    if (log) fclose(log);
+    CoUninitialize();
+    return 0;
+}
+
+static HICON make_icon(uint32_t rgb)
+{
+    static uint32_t px[TRAY_N * TRAY_N];
+    static const uint8_t mask[TRAY_N * TRAY_N / 8];
+    tray_draw(px, rgb);
+    ICONINFO ii = {TRUE, 0, 0, CreateBitmap(TRAY_N, TRAY_N, 1, 1, mask), CreateBitmap(TRAY_N, TRAY_N, 1, 32, px)};
+    HICON h = CreateIconIndirect(&ii);
+    DeleteObject(ii.hbmMask); DeleteObject(ii.hbmColor);
+    return h;
+}
+
+static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    static NOTIFYICONDATAA nid;
+    static HICON on, off;
+    static UINT taskbar_created;
+    if (m == WM_CREATE) {
+        on = make_icon(0x2E9E5B); off = make_icon(0x808080);
+        taskbar_created = RegisterWindowMessageA("TaskbarCreated");
+        nid.cbSize = sizeof(nid); nid.hWnd = w; nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY; nid.hIcon = off;
+        snprintf(nid.szTip, sizeof(nid.szTip), "AirPods sender");
+        Shell_NotifyIconA(NIM_ADD, &nid);
+        return 0;
+    }
+    if (m == WM_STATUS) {
+        nid.hIcon = wp ? on : off;
+        snprintf(nid.szTip, sizeof(nid.szTip), "AirPods sender: %s", g_status);
+        if (!Shell_NotifyIconA(NIM_MODIFY, &nid)) Shell_NotifyIconA(NIM_ADD, &nid);
+        return 0;
+    }
+    if (m == WM_TRAY && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP)) {
+        POINT pt;
+        HMENU menu = CreatePopupMenu();
+        AppendMenuA(menu, MF_STRING | MF_GRAYED, 0, g_status);
+        AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuA(menu, MF_STRING, ID_EXIT, "Exit");
+        GetCursorPos(&pt);
+        SetForegroundWindow(w);   /* so the menu closes when you click elsewhere */
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, w, NULL);
+        PostMessageA(w, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        return 0;
+    }
+    if (m == WM_COMMAND && LOWORD(wp) == ID_EXIT) { DestroyWindow(w); return 0; }
+    if (m == WM_DESTROY) { Shell_NotifyIconA(NIM_DELETE, &nid); PostQuitMessage(0); return 0; }
+    if (taskbar_created && m == taskbar_created) { Shell_NotifyIconA(NIM_ADD, &nid); return 0; }
+    return DefWindowProcA(w, m, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
+{
+    CreateMutexA(NULL, TRUE, "airpods-sender-running");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxA(NULL, "It is already running. Look for its icon near the clock (click the ^ arrow).",
+                    "AirPods sender", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    if (cmd && *cmd) g_port_arg = cmd;
+    WNDCLASSA wc = {0};
+    wc.lpfnWndProc = wnd_proc; wc.hInstance = inst; wc.lpszClassName = "airpods-sender";
+    RegisterClassA(&wc);
+    /* a normal but never shown window, so it hears when Explorer restarts */
+    g_wnd = CreateWindowA("airpods-sender", "AirPods sender", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, inst, NULL);
+    if (!g_wnd) return 1;
+    HANDLE th = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    MSG msg;
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    InterlockedExchange(&g_quit, 1);
+    WaitForSingleObject(th, 3000);
+    return 0;
 }

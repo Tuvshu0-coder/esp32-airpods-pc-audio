@@ -38,5 +38,7 @@ The firmware is adapted from Espressif's `a2dp_source` example (Unlicense OR CC0
 Build the sender with:
 
 ```
-zig cc -target x86_64-windows-gnu -O2 -Icommon pc/airpods_sender.c -o airpods-sender.exe -lole32 -ladvapi32 -luser32
+zig cc -target x86_64-windows-gnu -O2 -Icommon pc/airpods_sender.c -o airpods-sender.exe -lole32 -ladvapi32 -luser32 -lshell32 -lgdi32 -Wl,--subsystem,windows
 ```
+
+The sender has no window. Its tray icon near the clock is green while sending and grey while waiting for the ESP32. Right-click it and choose Exit before flashing.
