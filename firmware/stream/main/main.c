@@ -13,6 +13,7 @@
 #include <inttypes.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_system.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/timers.h"
 #include "nvs.h"
@@ -434,6 +435,11 @@ static void uart_audio_task(void *arg)
             ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu",
                      (unsigned long)good, (unsigned long)bad,
                      (unsigned long)full, (unsigned long)s_gaps);
+            TaskHandle_t app = xTaskGetHandle("BtAppTask");
+            ESP_LOGI("AUDIO", "spare stack: bt app %u, audio %u; free memory %lu",
+                     app ? (unsigned)uxTaskGetStackHighWaterMark(app) : 0,
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     (unsigned long)esp_get_minimum_free_heap_size());
         }
         if (!uart_get(&c, 1) || c != AP_MAGIC0) continue;
         if (!uart_get(&c, 1) || c != AP_MAGIC1) continue;
