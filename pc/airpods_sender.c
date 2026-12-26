@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -40,11 +42,24 @@ static HANDLE open_port(const char *port)
     return h;
 }
 
+/* Loopback audio can arrive before Windows applies its volume, so apply it here. */
+static float windows_gain(IAudioEndpointVolume *vol)
+{
+    BOOL mute = FALSE; float level = 1, db = 0;
+    if (!vol) return 1;
+    IAudioEndpointVolume_GetMute(vol, &mute);
+    IAudioEndpointVolume_GetMasterVolumeLevelScalar(vol, &level);
+    if (mute || level <= 0) return 0;
+    if (FAILED(IAudioEndpointVolume_GetMasterVolumeLevel(vol, &db)) || db >= 0) return 1;
+    return powf(10.0f, db / 20.0f);
+}
+
 /* returns 1 to restart capture (output device changed), 0 if the port is gone */
 static int run(HANDLE com, FILE *log)
 {
     IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL;
     IAudioClient *ac = NULL; IAudioCaptureClient *cap = NULL;
+    IAudioEndpointVolume *vol = NULL;
     static int16_t block[AP_FRAMES * 2];
     static uint8_t pkt[AP_PACKET], rx[512];
     static adpcm_t l, r;
@@ -67,6 +82,7 @@ static int run(HANDLE com, FILE *log)
         Sleep(2000);
         goto done;
     }
+    IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&vol);
     printf("Capturing. Play something on the PC. Close this window to stop.\n");
 
     for (;;) {
@@ -77,11 +93,12 @@ static int run(HANDLE com, FILE *log)
             BYTE *data; UINT32 frames; DWORD flags;
             if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &frames, &flags, NULL, NULL))) goto done;
             const int16_t *in = (const int16_t *)data;
+            float gain = windows_gain(vol);
             for (UINT32 i = 0; i < frames; i++) {
                 int16_t a = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i];
                 int16_t b = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i + 1];
                 if (abs(a) > peak) peak = abs(a);
-                block[2 * fill] = a; block[2 * fill + 1] = b;
+                block[2 * fill] = (int16_t)(a * gain); block[2 * fill + 1] = (int16_t)(b * gain);
                 if (++fill == AP_FRAMES) {
                     DWORD wrote = 0;
                     ap_build_packet(pkt, &l, &r, block);
@@ -113,6 +130,7 @@ static int run(HANDLE com, FILE *log)
         Sleep(4);
     }
 done:
+    if (vol) IAudioEndpointVolume_Release(vol);
     if (cap) IAudioCaptureClient_Release(cap);
     if (ac) { IAudioClient_Stop(ac); IAudioClient_Release(ac); }
     if (dev) IMMDevice_Release(dev);
