@@ -43,6 +43,7 @@
 enum {
     BT_APP_STACK_UP_EVT   = 0x0000,    /* event for stack up */
     BT_APP_HEART_BEAT_EVT = 0xff00,    /* event for heart beat */
+    BT_APP_SOUND_EVT      = 0xff01,    /* sound arrived while the stream is paused */
 };
 
 /* A2DP global states */
@@ -111,7 +112,8 @@ static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param);
 static esp_bd_addr_t s_peer_bda = {0};                        /* Bluetooth Device Address of peer device*/
 static uint8_t s_peer_bdname[ESP_BT_GAP_MAX_BDNAME_LEN + 1];  /* Bluetooth Device Name of peer device*/
 static int s_a2d_state = APP_AV_STATE_IDLE;                   /* A2DP global state */
-static int s_media_state = APP_AV_MEDIA_STATE_IDLE;           /* sub states of APP_AV_STATE_CONNECTED */
+static volatile int s_media_state = APP_AV_MEDIA_STATE_IDLE;           /* sub states of APP_AV_STATE_CONNECTED */
+static volatile TickType_t s_last_sound = 0;                  /* when non-silent audio last arrived */
 static int s_intv_cnt = 0;                                    /* count of heart beat intervals */
 static int s_connecting_intv = 0;                             /* count of heart beat intervals for connecting */
 static uint32_t s_pkt_cnt = 0;                                /* count of packets */
@@ -386,6 +388,8 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 
 /* ---- audio from the PC over UART0 ---- */
 #define RING_BYTES   (40 * 1024)     /* about 230 ms of audio */
+#define SILENCE_PEAK 8               /* decoded silence is not always exactly 0 */
+#define IDLE_MS      60000           /* pause the Bluetooth stream after this much silence */
 #define PREFILL      (16 * 1024)
 static StreamBufferHandle_t s_ring;
 static volatile uint32_t s_gaps;  /* times playback ran out of audio */
@@ -419,6 +423,8 @@ static void uart_audio_task(void *arg)
     static uint8_t body[AP_BODY + 1];
     static int16_t pcm[AP_FRAMES * 2];
     uint32_t good = 0, bad = 0, full = 0;
+    int loudest = 0;
+    TickType_t last_wake = 0;
     TickType_t last = xTaskGetTickCount();
     uint8_t c = 0;
 
@@ -432,9 +438,10 @@ static void uart_audio_task(void *arg)
     for (;;) {
         if (xTaskGetTickCount() - last >= pdMS_TO_TICKS(5000)) {
             last = xTaskGetTickCount();
-            ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu",
+            ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu, loudest %d, stream %d",
                      (unsigned long)good, (unsigned long)bad,
-                     (unsigned long)full, (unsigned long)s_gaps);
+                     (unsigned long)full, (unsigned long)s_gaps, loudest, s_media_state);
+            loudest = 0;
             TaskHandle_t app = xTaskGetHandle("BtAppTask");
             ESP_LOGI("AUDIO", "spare stack: bt app %u, audio %u; free memory %lu",
                      app ? (unsigned)uxTaskGetStackHighWaterMark(app) : 0,
@@ -448,6 +455,23 @@ static void uart_audio_task(void *arg)
             continue;
         }
         good++;
+        int peak = 0;
+        for (int i = 0; i < AP_FRAMES * 2; i++) {
+            int v = abs(pcm[i]);
+            if (v > peak) peak = v;
+        }
+        if (peak > loudest) loudest = peak;
+        if (peak > SILENCE_PEAK) {
+            s_last_sound = xTaskGetTickCount();
+            if (s_a2d_state == APP_AV_STATE_CONNECTED && s_media_state == APP_AV_MEDIA_STATE_IDLE &&
+                    s_last_sound - last_wake >= pdMS_TO_TICKS(1000)) {
+                last_wake = s_last_sound;
+                bt_app_work_dispatch(bt_app_av_sm_hdlr, BT_APP_SOUND_EVT, NULL, 0, NULL);
+            }
+        }
+        if (s_media_state != APP_AV_MEDIA_STATE_STARTED) {
+            continue;   /* paused: nobody empties the buffer, so it would only go stale */
+        }
         /* drop the whole block if there is no room, so left/right stay aligned */
         if (xStreamBufferSpacesAvailable(s_ring) >= sizeof(pcm)) {
             xStreamBufferSend(s_ring, pcm, sizeof(pcm), 0);
@@ -601,73 +625,54 @@ static void bt_app_av_state_connecting_hdlr(uint16_t event, void *param)
     }
 }
 
+/* Streaming silence for many minutes left the AirPods mute, so the stream is
+ * paused when the PC is quiet and restarted when sound arrives. */
 static void bt_app_av_media_proc(uint16_t event, void *param)
 {
-    esp_a2d_cb_param_t *a2d = NULL;
+    esp_a2d_cb_param_t *a2d = (esp_a2d_cb_param_t *)(param);
+    bool ack = event == ESP_A2D_MEDIA_CTRL_ACK_EVT;
+    bool ok = ack && a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS;
+    bool quiet = xTaskGetTickCount() - s_last_sound >= pdMS_TO_TICKS(IDLE_MS);
 
     switch (s_media_state) {
-    case APP_AV_MEDIA_STATE_IDLE: {
-        if (event == BT_APP_HEART_BEAT_EVT) {
-            ESP_LOGI(BT_AV_TAG, "a2dp media ready checking ...");
+    case APP_AV_MEDIA_STATE_IDLE:
+        if (event == BT_APP_SOUND_EVT || (event == BT_APP_HEART_BEAT_EVT && !quiet)) {
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-        } else if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
-            if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media ready, starting ...");
-                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
-                s_media_state = APP_AV_MEDIA_STATE_STARTING;
-            }
+        } else if (ok && a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY) {
+            ESP_LOGI(BT_AV_TAG, "a2dp media ready, starting ...");
+            s_intv_cnt = 0;
+            s_media_state = APP_AV_MEDIA_STATE_STARTING;
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
         }
         break;
-    }
-    case APP_AV_MEDIA_STATE_STARTING: {
-        if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
-            if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media start successfully.");
-                s_intv_cnt = 0;
-                s_media_state = APP_AV_MEDIA_STATE_STARTED;
-            } else {
-                /* not started successfully, transfer to idle state */
-                ESP_LOGI(BT_AV_TAG, "a2dp media start failed.");
-                s_media_state = APP_AV_MEDIA_STATE_IDLE;
-            }
+    case APP_AV_MEDIA_STATE_STARTING:
+        if (ack && a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
+            ESP_LOGI(BT_AV_TAG, "a2dp media start %s", ok ? "successfully." : "failed.");
+            s_media_state = ok ? APP_AV_MEDIA_STATE_STARTED : APP_AV_MEDIA_STATE_IDLE;
+        } else if (event == BT_APP_HEART_BEAT_EVT && ++s_intv_cnt >= 2) {
+            ESP_LOGW(BT_AV_TAG, "no answer to start, trying again");
+            s_media_state = APP_AV_MEDIA_STATE_IDLE;
         }
         break;
-    }
-    case APP_AV_MEDIA_STATE_STARTED: {
-        if (event == BT_APP_HEART_BEAT_EVT) {
-            /* stop media after 10 heart beat intervals */
-            if (0) { /* keep playing */
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspending...");
-                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
-                s_media_state = APP_AV_MEDIA_STATE_STOPPING;
-                s_intv_cnt = 0;
-            }
+    case APP_AV_MEDIA_STATE_STARTED:
+        if (event == BT_APP_HEART_BEAT_EVT && quiet) {
+            ESP_LOGI(BT_AV_TAG, "PC is quiet, pausing the stream");
+            s_intv_cnt = 0;
+            s_media_state = APP_AV_MEDIA_STATE_STOPPING;
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
         }
         break;
-    }
-    case APP_AV_MEDIA_STATE_STOPPING: {
-        if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
-            if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspend successfully, disconnecting...");
-                s_media_state = APP_AV_MEDIA_STATE_IDLE;
-                esp_a2d_source_disconnect(s_peer_bda);
-                s_a2d_state = APP_AV_STATE_DISCONNECTING;
-            } else {
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspending...");
-                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
-            }
+    case APP_AV_MEDIA_STATE_STOPPING:
+        if (ack && a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND) {
+            ESP_LOGI(BT_AV_TAG, "a2dp media pause %s", ok ? "successfully." : "failed.");
+            s_media_state = ok ? APP_AV_MEDIA_STATE_IDLE : APP_AV_MEDIA_STATE_STARTED;
+        } else if (event == BT_APP_HEART_BEAT_EVT && ++s_intv_cnt >= 2) {
+            ESP_LOGW(BT_AV_TAG, "no answer to pause");
+            s_media_state = APP_AV_MEDIA_STATE_IDLE;
         }
         break;
-    }
-    default: {
+    default:
         break;
-    }
     }
 }
 
@@ -689,6 +694,9 @@ static void bt_app_av_state_connected_hdlr(uint16_t event, void *param)
         a2d = (esp_a2d_cb_param_t *)(param);
         if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
             s_pkt_cnt = 0;
+        } else if (s_media_state == APP_AV_MEDIA_STATE_STARTED) {
+            ESP_LOGI(BT_AV_TAG, "stream paused by the AirPods");
+            s_media_state = APP_AV_MEDIA_STATE_IDLE;
         }
         break;
     }
@@ -696,6 +704,7 @@ static void bt_app_av_state_connected_hdlr(uint16_t event, void *param)
         // not supposed to occur for A2DP source
         break;
     case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+    case BT_APP_SOUND_EVT:
     case BT_APP_HEART_BEAT_EVT: {
         bt_app_av_media_proc(event, param);
         break;

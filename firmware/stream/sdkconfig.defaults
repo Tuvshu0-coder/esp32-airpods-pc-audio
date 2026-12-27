@@ -11,3 +11,5 @@ CONFIG_EXAMPLE_PEER_DEVICE_NAME="MyPods"
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 # headroom: button presses and saved-device lookups run on this task
 CONFIG_BT_BTC_TASK_STACK_SIZE=4096
+# not used here; off to save memory
+CONFIG_BT_BLE_ENABLED=n
