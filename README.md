@@ -42,3 +42,5 @@ zig cc -target x86_64-windows-gnu -O2 -Icommon pc/airpods_sender.c -o airpods-se
 ```
 
 The sender has no window. Its tray icon near the clock is green while sending and grey while waiting for the ESP32. Right-click it and choose Exit before flashing.
+
+After the first pairing the ESP32 only connects to that same device. Flash it again to pair a different one (flashing erases the pairing).

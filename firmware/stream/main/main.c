@@ -119,6 +119,8 @@ static int s_connecting_intv = 0;                             /* count of heart 
 static uint32_t s_pkt_cnt = 0;                                /* count of packets */
 static esp_avrc_rn_evt_cap_mask_t s_avrc_peer_rn_cap;         /* AVRC target notification event capability bit mask */
 static int s_fail_count = 0;
+static esp_bd_addr_t s_owner_bda;                             /* the one device we may connect to, once paired */
+static bool s_has_owner = false;
 static void peer_save(void);
 static bool peer_load(void);
 static TimerHandle_t s_tmr;                                   /* handle of heart beat timer */
@@ -213,6 +215,11 @@ static void filter_inquiry_scan_result(esp_bt_gap_cb_param_t *param)
     if (eir) {
         get_name_from_eir(eir, s_peer_bdname, NULL);
         if (strcmp((char *)s_peer_bdname, remote_device_name) == 0) {
+            /* anyone can use this name: once paired, only accept the same device */
+            if (s_has_owner && memcmp(param->disc_res.bda, s_owner_bda, ESP_BD_ADDR_LEN) != 0) {
+                ESP_LOGW(BT_AV_TAG, "Ignoring another device named %s: %s", s_peer_bdname, bda_str);
+                return;
+            }
             ESP_LOGI(BT_AV_TAG, "Found a target device, address %s, name %s", bda_str, s_peer_bdname);
             s_a2d_state = APP_AV_STATE_DISCOVERED;
             memcpy(s_peer_bda, param->disc_res.bda, ESP_BD_ADDR_LEN);
@@ -492,6 +499,11 @@ static void uart_audio_start(void)
 static void peer_save(void)
 {
     nvs_handle_t h;
+    if (s_has_owner) {
+        return;
+    }
+    memcpy(s_owner_bda, s_peer_bda, ESP_BD_ADDR_LEN);
+    s_has_owner = true;
     if (nvs_open("airpods", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_blob(h, "bda", s_peer_bda, ESP_BD_ADDR_LEN);
         nvs_commit(h);
@@ -503,12 +515,14 @@ static bool peer_load(void)
 {
     nvs_handle_t h;
     size_t n = ESP_BD_ADDR_LEN;
-    bool ok = false;
-    if (nvs_open("airpods", NVS_READONLY, &h) == ESP_OK) {
-        ok = nvs_get_blob(h, "bda", s_peer_bda, &n) == ESP_OK && n == ESP_BD_ADDR_LEN;
+    if (!s_has_owner && nvs_open("airpods", NVS_READONLY, &h) == ESP_OK) {
+        s_has_owner = nvs_get_blob(h, "bda", s_owner_bda, &n) == ESP_OK && n == ESP_BD_ADDR_LEN;
         nvs_close(h);
     }
-    return ok;
+    if (s_has_owner) {
+        memcpy(s_peer_bda, s_owner_bda, ESP_BD_ADDR_LEN);
+    }
+    return s_has_owner;
 }
 
 static void bt_app_a2d_heart_beat(TimerHandle_t arg)
