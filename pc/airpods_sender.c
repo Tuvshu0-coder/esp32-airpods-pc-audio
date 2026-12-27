@@ -1,4 +1,5 @@
-/* Captures what Windows is playing (WASAPI loopback) and sends it to the ESP32.
+/* Captures what Windows is playing (WASAPI loopback), compresses it for Bluetooth
+ * (SBC) and sends it to the ESP32, which passes it on unchanged.
  * Runs without a window: right-click its tray icon to exit. */
 #define COBJMACROS
 #define INITGUID
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "audio_protocol.h"
+#include "sbc.h"
 #include "tray_icon.h"
 
 #define WM_TRAY   (WM_APP + 1)
@@ -82,22 +84,44 @@ static void press_media_key(char k)
     SendInput(2, in, sizeof(INPUT));
 }
 
+/* SBC settings byte -> encoder settings. Returns 0 if we cannot send that. */
+static int sbc_settings(int config, int bitpool, struct sbc_frame *f)
+{
+    memset(f, 0, sizeof(*f));
+    f->freq = (enum sbc_freq)(config >> 6);
+    f->nblocks = 4 * (((config >> 4) & 3) + 1);
+    f->mode = (enum sbc_mode)((config >> 2) & 3);
+    f->bam = (config & 2) ? SBC_BAM_SNR : SBC_BAM_LOUDNESS;
+    f->nsubbands = (config & 1) ? 8 : 4;
+    f->bitpool = bitpool;
+    unsigned n = sbc_get_frame_size(f);
+    return f->freq == SBC_FREQ_44K1 && f->mode != SBC_MODE_MONO && n >= 8 && n <= AP_MAX_FRAME;
+}
+
+static int16_t to_16(float x)
+{
+    x *= 32768.0f;
+    return x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : (int16_t)lrintf(x);
+}
+
 /* returns 1 to restart capture (output device changed), 0 if the port is gone */
 static int run(HANDLE com, FILE *log)
 {
     IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL;
     IAudioClient *ac = NULL; IAudioCaptureClient *cap = NULL;
     IAudioEndpointVolume *vol = NULL;
-    static int16_t block[AP_FRAMES * 2];
-    static uint8_t pkt[AP_PACKET], rx[512];
-    static adpcm_t l, r;
-    static ap_keys_t keys;
+    static int16_t block[AP_GROUP * SBC_MAX_SAMPLES * 2];
+    static uint8_t frames_out[AP_GROUP * AP_MAX_FRAME], pkt[AP_MAX_PACKET], rx[512];
+    static struct sbc_frame sbc_cfg;
+    static sbc_t enc;
+    static ap_lines_t in_lines;
     int fill = 0, result = 1;
     DWORD last = GetTickCount();
+    if (!sbc_cfg.bitpool) { sbc_settings(AP_SBC_CONFIG, AP_SBC_BITPOOL, &sbc_cfg); sbc_reset(&enc); }
 
     WAVEFORMATEX wf = {0};
-    wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = 2; wf.nSamplesPerSec = AP_RATE;
-    wf.wBitsPerSample = 16; wf.nBlockAlign = 4; wf.nAvgBytesPerSec = AP_RATE * 4;
+    wf.wFormatTag = 3 /* IEEE float */; wf.nChannels = 2; wf.nSamplesPerSec = AP_RATE;
+    wf.wBitsPerSample = 32; wf.nBlockAlign = 8; wf.nAvgBytesPerSec = AP_RATE * 8;
 
     if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) ||
         FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) ||
@@ -121,17 +145,21 @@ static int run(HANDLE com, FILE *log)
         while (next) {
             BYTE *data; UINT32 frames; DWORD flags;
             if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &frames, &flags, NULL, NULL))) goto done;
-            const int16_t *in = (const int16_t *)data;
-            float gain = windows_gain(vol);
+            const float *in = (const float *)data;
+            float gain = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : windows_gain(vol);
             for (UINT32 i = 0; i < frames; i++) {
-                int16_t a = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i];
-                int16_t b = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : in[2 * i + 1];
-                block[2 * fill] = (int16_t)(a * gain); block[2 * fill + 1] = (int16_t)(b * gain);
-                if (++fill == AP_FRAMES) {
+                block[2 * fill] = gain > 0 ? to_16(in[2 * i] * gain) : 0;
+                block[2 * fill + 1] = gain > 0 ? to_16(in[2 * i + 1] * gain) : 0;
+                int n = sbc_cfg.nblocks * sbc_cfg.nsubbands;
+                if (++fill >= AP_GROUP * n) {
                     DWORD wrote = 0;
-                    ap_build_packet(pkt, &l, &r, block);
-                    if (!WriteFile(com, pkt, sizeof(pkt), &wrote, NULL)) { result = 0; goto done; }
+                    int peak = 0, flen = (int)sbc_get_frame_size(&sbc_cfg);
+                    for (int j = 0; j < 2 * fill; j++) if (abs(block[j]) > peak) peak = abs(block[j]);
+                    for (int g = 0; g < AP_GROUP; g++)
+                        sbc_encode(&enc, block + 2 * g * n, 2, block + 2 * g * n + 1, 2,
+                                   &sbc_cfg, frames_out + g * flen, flen);
                     fill = 0;
+                    if (!WriteFile(com, pkt, ap_build_audio(pkt, peak, frames_out, flen), &wrote, NULL)) { result = 0; goto done; }
                 }
             }
             IAudioCaptureClient_ReleaseBuffer(cap, frames);
@@ -140,8 +168,14 @@ static int run(HANDLE com, FILE *log)
         DWORD got = 0;
         if (!ReadFile(com, rx, sizeof(rx), &got, NULL)) { result = 0; goto done; }
         for (DWORD i = 0; i < got; i++) {
-            char k = ap_key_feed(&keys, (char)rx[i]);
-            if (k) press_media_key(k);
+            char k = ap_line_feed(&in_lines, (char)rx[i]);
+            if (k == 'C') {
+                struct sbc_frame f;
+                if (sbc_settings(in_lines.config, in_lines.bitpool, &f) && memcmp(&f, &sbc_cfg, sizeof(f))) {
+                    sbc_cfg = f; sbc_reset(&enc); fill = 0;
+                }
+            }
+            else if (k) press_media_key(k);
         }
         if (got && log) { fwrite(rx, 1, got, log); fflush(log); }
         if (GetTickCount() - last >= 500) {

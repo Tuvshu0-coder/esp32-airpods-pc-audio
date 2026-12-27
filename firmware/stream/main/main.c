@@ -14,7 +14,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_system.h"
-#include "freertos/stream_buffer.h"
+#include <stdatomic.h>
+#include "sbc_encoder.h"
 #include "freertos/timers.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -393,31 +394,61 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     bt_app_work_dispatch(bt_app_av_sm_hdlr, event, param, sizeof(esp_a2d_cb_param_t), NULL);
 }
 
-/* ---- audio from the PC over UART0 ---- */
-#define RING_BYTES   (40 * 1024)     /* about 230 ms of audio */
-#define SILENCE_PEAK 8               /* decoded silence is not always exactly 0 */
+/* ---- audio from the PC over UART0, already SBC compressed ---- */
+#define SLOTS        80              /* frames held, about 230 ms */
+#define PREFILL      32              /* about 93 ms */
+#define SILENCE_PEAK 2
 #define IDLE_MS      60000           /* pause the Bluetooth stream after this much silence */
-#define PREFILL      (16 * 1024)
-static StreamBufferHandle_t s_ring;
-static volatile uint32_t s_gaps;  /* times playback ran out of audio */
+typedef struct { uint8_t len; uint8_t data[AP_MAX_FRAME]; } slot_t;
+static slot_t *s_slots;
+static atomic_uint s_head, s_tail;   /* written by the UART task / the Bluetooth task */
+static volatile uint32_t s_gaps;     /* times playback ran out of audio */
+static volatile uint32_t s_misfit;   /* frames not matching the agreed settings */
+static volatile uint16_t s_sbc;      /* agreed settings byte and bitpool, 0 = unknown yet */
 
+/* The library asks for PCM here, but its encoder is replaced below. */
 static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
 {
-    static bool playing = false;
     if (data == NULL || len < 0) {
         return 0;
     }
-    size_t have = xStreamBufferBytesAvailable(s_ring);
+    memset(data, 0, len);
+    return len;
+}
+
+/* The linker sends the library's SBC_Encoder() calls here (see CMakeLists.txt).
+ * Hand over the next frame from the PC; if there is none, let the real encoder
+ * compress silence, which the callback above supplied. */
+void __real_SBC_Encoder(SBC_ENC_PARAMS *p);
+void __wrap_SBC_Encoder(SBC_ENC_PARAMS *p)
+{
+    static bool playing = false;
+    s_sbc = (uint16_t)((p->FrameHeader & 255) << 8 | (p->s16BitPool & 255));
+
+    unsigned tail = atomic_load_explicit(&s_tail, memory_order_relaxed);
+    unsigned have = atomic_load_explicit(&s_head, memory_order_acquire) - tail;
     if (!playing && have >= PREFILL) {
         playing = true;
     }
-    size_t got = playing ? xStreamBufferReceive(s_ring, data, len, 0) : 0;
-    if (got < (size_t)len) {
-        memset(data + got, 0, len - got);
-        if (playing) s_gaps++;
+    if (playing && have == 0) {
         playing = false;
+        s_gaps++;
     }
-    return len;
+    if (playing) {
+        const slot_t *f = &s_slots[tail % SLOTS];
+        bool fits = f->data[0] == 0x9C && f->data[1] == (p->FrameHeader & 255) && f->data[2] == p->s16BitPool;
+        if (fits) {
+            memcpy(p->pu8Packet, f->data, f->len);
+            p->u16PacketLength = f->len;
+        } else {
+            s_misfit++;
+        }
+        atomic_store_explicit(&s_tail, tail + 1, memory_order_release);
+        if (fits) {
+            return;
+        }
+    }
+    __real_SBC_Encoder(p);
 }
 
 static bool uart_get(uint8_t *buf, int n)
@@ -425,10 +456,16 @@ static bool uart_get(uint8_t *buf, int n)
     return uart_read_bytes(UART_NUM_0, buf, n, pdMS_TO_TICKS(200)) == n;
 }
 
+static void report_sbc(void)
+{
+    if (s_sbc) {
+        printf("\n" AP_SBC_TAG "%04X\n", s_sbc);
+    }
+}
+
 static void uart_audio_task(void *arg)
 {
-    static uint8_t body[AP_BODY + 1];
-    static int16_t pcm[AP_FRAMES * 2];
+    static uint8_t body[AP_MAX_PACKET];
     uint32_t good = 0, bad = 0, full = 0;
     int loudest = 0;
     TickType_t last_wake = 0;
@@ -445,28 +482,32 @@ static void uart_audio_task(void *arg)
     for (;;) {
         if (xTaskGetTickCount() - last >= pdMS_TO_TICKS(5000)) {
             last = xTaskGetTickCount();
-            ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu, loudest %d, stream %d",
+            ESP_LOGI("AUDIO", "good %lu, damaged %lu, buffer full %lu, gaps %lu, misfit %lu, loudest %d, stream %d",
                      (unsigned long)good, (unsigned long)bad,
-                     (unsigned long)full, (unsigned long)s_gaps, loudest, s_media_state);
+                     (unsigned long)full, (unsigned long)s_gaps, (unsigned long)s_misfit, loudest, s_media_state);
             loudest = 0;
+            report_sbc();
             TaskHandle_t app = xTaskGetHandle("BtAppTask");
             ESP_LOGI("AUDIO", "spare stack: bt app %u, audio %u; free memory %lu",
                      app ? (unsigned)uxTaskGetStackHighWaterMark(app) : 0,
                      (unsigned)uxTaskGetStackHighWaterMark(NULL),
                      (unsigned long)esp_get_minimum_free_heap_size());
         }
+        static uint16_t told;
+        if (s_sbc != told) {
+            told = s_sbc;
+            report_sbc();
+        }
         if (!uart_get(&c, 1) || c != AP_MAGIC0) continue;
-        if (!uart_get(&c, 1) || c != AP_MAGIC1) continue;
-        if (!uart_get(body, sizeof(body)) || !ap_parse_packet(body, pcm)) {
+        if (!uart_get(&c, 1)) continue;
+        if (c != AP_MAGIC_AUDIO) continue;
+        int rest = uart_get(body, AP_HEAD) ? ap_audio_rest(body) : 0;
+        if (!rest || !uart_get(body + AP_HEAD, rest) || !ap_audio_ok(body)) {
             bad++;
             continue;
         }
         good++;
-        int peak = 0;
-        for (int i = 0; i < AP_FRAMES * 2; i++) {
-            int v = abs(pcm[i]);
-            if (v > peak) peak = v;
-        }
+        int peak = body[0] | (body[1] << 8), flen = body[3];
         if (peak > loudest) loudest = peak;
         if (peak > SILENCE_PEAK) {
             s_last_sound = xTaskGetTickCount();
@@ -479,19 +520,24 @@ static void uart_audio_task(void *arg)
         if (s_media_state != APP_AV_MEDIA_STATE_STARTED) {
             continue;   /* paused: nobody empties the buffer, so it would only go stale */
         }
-        /* drop the whole block if there is no room, so left/right stay aligned */
-        if (xStreamBufferSpacesAvailable(s_ring) >= sizeof(pcm)) {
-            xStreamBufferSend(s_ring, pcm, sizeof(pcm), 0);
-        } else {
-            full++;
+        for (int i = 0; i < AP_GROUP; i++) {
+            unsigned head = atomic_load_explicit(&s_head, memory_order_relaxed);
+            if (head - atomic_load_explicit(&s_tail, memory_order_acquire) >= SLOTS) {
+                full++;
+                break;
+            }
+            slot_t *f = &s_slots[head % SLOTS];
+            f->len = flen;
+            memcpy(f->data, body + AP_HEAD + i * flen, flen);
+            atomic_store_explicit(&s_head, head + 1, memory_order_release);
         }
     }
 }
 
 static void uart_audio_start(void)
 {
-    s_ring = xStreamBufferCreate(RING_BYTES, 1);
-    assert(s_ring);
+    s_slots = calloc(SLOTS, sizeof(slot_t));
+    assert(s_slots);
     xTaskCreatePinnedToCore(uart_audio_task, "uart_audio", 4096, NULL, 5, NULL, 1);
 }
 
